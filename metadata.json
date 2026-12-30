@@ -1,0 +1,6 @@
+{
+  "name": "SMARTFLOW AI",
+  "description": "Intelligent 8-junction adaptive traffic management simulation with 4 hospitals, J8 fire station HQ, emergency preemption, coordinated signal control, and driver approach alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
