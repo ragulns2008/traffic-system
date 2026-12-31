@@ -91,6 +91,7 @@ interface ClientMeta {
   role: 'simulator' | 'driver' | 'bridge';
   authenticated: boolean;
   ready: boolean;
+  visible: boolean;
   simulatorId: string | null;
   lastHeartbeatAt: string | null;
   lastSeenMs: number;
@@ -98,6 +99,20 @@ interface ClientMeta {
   driverName: string | null;
   isAlive: boolean;
   authTimer: NodeJS.Timeout | null;
+}
+
+interface DispatchDiagnostic {
+  tripId: string | null;
+  dispatchId: string | null;
+  hospitalId: string | null;
+  simVehicleId: string | null;
+  appVehicleId: string | null;
+  targetClientId: string | null;
+  targetSimulatorId: string | null;
+  matchedBy: string | null;
+  status: string;
+  failureReason: string | null;
+  at: string;
 }
 
 const __filename = fileURLToPath(import.meta.url);
@@ -124,6 +139,7 @@ const MAX_TRIP_HISTORY = 100;
 
 let activeTripId: string | null = null;
 let latestTelemetry: AmbulanceTelemetry | null = null;
+let lastDispatchDiag: DispatchDiagnostic | null = null;
 
 // Seed registered ambulance fleet mapped to the 4 real hospital campuses
 const INITIAL_UNITS: Array<{
@@ -407,6 +423,7 @@ function isSameOrigin(req: http.IncomingMessage): boolean {
 }
 
 const TRUSTED_SIMULATOR_ORIGINS = [
+  'https://traffic-system-ckvu.onrender.com',
   'https://smartflow-ai-1008.ai.studio',
   'https://ais-dev-u3oamt5zudfq7x5g4z4nw4-828258090835.asia-east1.run.app',
   'https://ais-pre-u3oamt5zudfq7x5g4z4nw4-828258090835.asia-east1.run.app',
@@ -599,6 +616,7 @@ function getConnectedSimulators(readyOnly = false): WebSocket[] {
   }
   entries.sort((a, b) => {
     if (a.meta.ready !== b.meta.ready) return a.meta.ready ? -1 : 1;
+    if (a.meta.visible !== b.meta.visible) return a.meta.visible ? -1 : 1;
     return b.meta.lastSeenMs - a.meta.lastSeenMs;
   });
   return entries.map((e) => e.ws);
@@ -880,7 +898,35 @@ async function executeDispatch(params: {
     pendingAcks.set(tripId, { resolve, timer });
   });
 
-  sendJson(sims[0], {
+  const targetWs = sims[0];
+  const targetMeta = wsClients.get(targetWs);
+  lastDispatchDiag = {
+    tripId: trip.tripId,
+    dispatchId: trip.dispatchId,
+    hospitalId: trip.hospitalId,
+    simVehicleId: unit.vehicleId,
+    appVehicleId: trip.appVehicleId,
+    targetClientId: targetMeta?.id ?? null,
+    targetSimulatorId: targetMeta?.simulatorId ?? null,
+    matchedBy,
+    status: 'FORWARDED',
+    failureReason: null,
+    at: new Date().toISOString(),
+  };
+  console.info('[SMARTFLOW Bridge] Forwarding dispatch:ambulance', {
+    tripId: trip.tripId,
+    dispatchId: trip.dispatchId,
+    vehicleId: unit.vehicleId,
+    appVehicleId: trip.appVehicleId,
+    hospitalId: trip.hospitalId,
+    matchedBy,
+    targetClientId: targetMeta?.id ?? null,
+    targetSimulatorId: targetMeta?.simulatorId ?? null,
+    targetVisible: Boolean(targetMeta?.visible),
+    readySimCount: sims.length,
+  });
+
+  sendJson(targetWs, {
     type: 'dispatch:ambulance',
     tripId: trip.tripId,
     dispatchId: trip.dispatchId,
@@ -900,6 +946,17 @@ async function executeDispatch(params: {
     updated.failureReason = ack.error || 'Simulator rejected dispatch';
     if (activeTripId === tripId) activeTripId = null;
     updateVehicleStatus(unit.vehicleId, 'AVAILABLE', null);
+    lastDispatchDiag = {
+      ...lastDispatchDiag,
+      status: 'FAILED',
+      failureReason: updated.failureReason,
+      at: new Date().toISOString(),
+    };
+    console.warn('[SMARTFLOW Bridge] Dispatch failed', {
+      tripId: updated.tripId,
+      vehicleId: unit.vehicleId,
+      reason: updated.failureReason,
+    });
     broadcastToConsumers({ type: 'dispatch:failed', trip: updated, error: updated.failureReason });
     return {
       httpStatus: 502,
@@ -912,6 +969,21 @@ async function executeDispatch(params: {
       },
     };
   }
+
+  lastDispatchDiag = {
+    ...lastDispatchDiag,
+    simVehicleId: updated.simVehicleId ?? unit.vehicleId,
+    status: updated.status,
+    failureReason: null,
+    at: new Date().toISOString(),
+  };
+  console.info('[SMARTFLOW Bridge] Dispatch confirmed by simulator', {
+    tripId: updated.tripId,
+    simVehicleId: updated.simVehicleId,
+    hospitalId: updated.hospitalId,
+    route: updated.route,
+    etaSec: updated.etaSec,
+  });
 
   return {
     httpStatus: 201,
@@ -1008,6 +1080,7 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
     role,
     authenticated: false,
     ready: false,
+    visible: true,
     simulatorId: null,
     lastHeartbeatAt: null,
     lastSeenMs: Date.now(),
@@ -1082,6 +1155,17 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
         }
         const nextReady = typeof msg.ready === 'boolean' ? msg.ready : true;
         meta.ready = nextReady;
+        if (typeof msg.visible === 'boolean') {
+          meta.visible = msg.visible;
+        }
+        if (msg.type === 'simulator:register') {
+          console.info('[SMARTFLOW Bridge] simulator:register', {
+            clientId: meta.id,
+            simulatorId: meta.simulatorId,
+            ready: meta.ready,
+            visible: meta.visible,
+          });
+        }
         broadcastSimStatus();
         sendJson(ws, {
           type: 'simulator:ack',
@@ -1089,6 +1173,7 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
           clientId: meta.id,
           simulatorId: meta.simulatorId,
           ready: meta.ready,
+          visible: meta.visible,
           simConnected: getConnectedSimulators(true).length > 0,
         });
         return;
@@ -1192,6 +1277,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
       clientId: m?.id ?? null,
       simulatorId: m?.simulatorId ?? null,
       ready: Boolean(m?.ready),
+      visible: Boolean(m?.visible),
       lastHeartbeatAt: m?.lastHeartbeatAt ?? null,
     };
   });
@@ -1204,6 +1290,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
     simulators: simSummary,
     wsClients: wsClients.size,
     activeTripId,
+    lastDispatch: lastDispatchDiag,
     hospitalCount: HOSPITAL_JUNCTIONS.length,
     registeredVehicles: vehicles.size,
     configured: {
@@ -1229,7 +1316,7 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
   if (!bootstrapExpected) {
     res.status(503).json({
       ok: false,
-      error: 'DRIVER_BOOTSTRAP_CODE is not configured on the server. Set it in Settings -> Secrets first.',
+      error: 'DRIVER_BOOTSTRAP_CODE is not configured on the server. Set it in your deployment environment variables first.',
     });
     return;
   }

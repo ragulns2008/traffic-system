@@ -3657,6 +3657,26 @@ function dispatchEmergencyVehicle(
 
   const veh = createVehicleAt(state, corridor, vehType, 0, bestLane, 'STRAIGHT');
   const requestedId = options?.vehicleId?.trim();
+
+  // If dispatching a new ambulance to a hospital bay that still holds a previously parked ambulance,
+  // or reusing a registered ambulance ID that is parked elsewhere, clear the stale parked record first
+  // so the moving ambulance keeps its exact registered ID (e.g. AMB-101..AMB-104) with no duplicate.
+  if (kind === 'AMBULANCE' && (destinationJunction || requestedId)) {
+    state.vehicles = state.vehicles.filter((o) => {
+      if (o.specialState !== 'PARKED_HOSPITAL') return true;
+      if (destinationJunction && o.parkedAtJunction === destinationJunction) return false;
+      if (requestedId && o.id === requestedId) return false;
+      return true;
+    });
+    if (
+      state.parkedAmbulance &&
+      ((destinationJunction && state.parkedAmbulance.parkedAtHospital === destinationJunction) ||
+        (requestedId && state.parkedAmbulance.vehicleId === requestedId))
+    ) {
+      state.parkedAmbulance = null;
+    }
+  }
+
   if (requestedId && kind === 'AMBULANCE') {
     // Avoid colliding with an existing active vehicle ID in the scene
     if (!state.vehicles.some((o) => o.id === requestedId)) {
@@ -3668,16 +3688,6 @@ function dispatchEmergencyVehicle(
   const isRealHospitalDest = Boolean(destinationJunction && HOSPITAL_JUNCTIONS.includes(destinationJunction));
   veh.destinationHospital = kind === 'AMBULANCE' && isRealHospitalDest ? (destinationJunction ?? null) : null;
   veh.specialState = 'NORMAL';
-
-  // If dispatching a new ambulance to a hospital bay that still holds a previously parked ambulance, clear the old parked vehicle first
-  if (kind === 'AMBULANCE' && destinationJunction) {
-    state.vehicles = state.vehicles.filter(
-      (o) => !(o.specialState === 'PARKED_HOSPITAL' && o.parkedAtJunction === destinationJunction)
-    );
-    if (state.parkedAmbulance?.parkedAtHospital === destinationJunction) {
-      state.parkedAmbulance = null;
-    }
-  }
 
   clearSpawnBubble(state, veh.x, veh.z);
   state.vehicles.push(veh);

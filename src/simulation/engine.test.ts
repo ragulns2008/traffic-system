@@ -1011,4 +1011,24 @@ test('external mobile bridge dispatch links tripId and registered vehicleId, str
   assert.equal(s.ambulance, null);
   assert.equal(s.parkedAmbulance?.parkedAtHospital, 'J3');
   assert.equal(s.parkedAmbulance?.tripId, 'TRIP-TEST-02');
+
+  // Re-dispatching the exact same parked unit (AMB-102) to a DIFFERENT hospital (J7) while paused
+  // must clear the stale parked unit at J3, keep ID AMB-102, resume s.running, and physically move.
+  s.running = false;
+  const d3 = dispatchAmbulanceToHospital(s, {
+    hospitalId: 'J7',
+    vehicleId: 'AMB-102',
+    tripId: 'TRIP-TEST-03',
+    driverName: 'Unit Two',
+  });
+  assert.equal(d3.ok, true);
+  assert.equal(d3.vehicleId, 'AMB-102', 'Re-dispatched unit must keep registered ID AMB-102');
+  assert.equal(s.running, true, 'Dispatch must automatically resume a paused simulation');
+  assert.equal(s.vehicles.filter((v) => v.id === 'AMB-102').length, 1, 'No duplicate AMB-102 may remain parked');
+  assert.equal(s.parkedAmbulance, null);
+  const t3Start = getAmbulanceTelemetry(s);
+  for (let i = 0; i < 40; i++) stepSimulation(s, 0.04);
+  const t3After = getAmbulanceTelemetry(s);
+  assert.equal(t3After.active, true);
+  assert.notEqual(t3After.x, t3Start.x, 'Re-dispatched AMB-102 must physically move toward J7');
 });
